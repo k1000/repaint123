@@ -1,7 +1,8 @@
-> **macOS fork — experimental:** Native MPS/CPU Gaussian rendering and synthetic
-> optimisation tests are available. **The full image-to-3D pipeline is not ported
-> yet.** See [MACOS.md](MACOS.md) for verified functionality, tests and remaining
-> blockers. The original installation/usage instructions below remain CUDA-only.
+> **Experimental native macOS fork:** Both headless stages—coarse reconstruction
+> and progressive repainting—have run on Apple Silicon/MPS through textured GLB
+> export. See [MACOS.md](MACOS.md) for EVO storage setup, tests, reproduction and
+> limitations. This is not a quality, speed or commercial-clearance guarantee.
+> The original CUDA installation instructions below do not apply on macOS.
 
 <h2 align="center"> <a href="https://github.com/PKU-YuanGroup/repaint123">Repaint123: Fast and High-quality One Image to 3D Generation with Progressive Controllable 2D Repainting(ECCV2024)</a></h2>
 <h5 align="center"> If you like our project, please give us a star ⭐ on GitHub for latest update.  </h2>

@@ -1,14 +1,13 @@
 import os
-import cv2
+from PIL import Image
 import time
 import tqdm
 import numpy as np
-import dearpygui.dearpygui as dpg
 
 import torch
 import torch.nn.functional as F
 
-import rembg
+from runtime import get_device, DeviceTimer
 
 from cam_utils import orbit_camera, OrbitCamera
 from gs_renderer import Renderer, MiniCam
@@ -20,6 +19,9 @@ class GUI:
     def __init__(self, opt):
         self.opt = opt  # shared with the trainer's opt to support in-place modification of rendering parameters.
         self.gui = opt.gui # enable gui
+        if self.gui:
+            global dpg
+            import dearpygui.dearpygui as dpg
         self.W = opt.W
         self.H = opt.H
         self.cam = OrbitCamera(opt.W, opt.H, r=opt.radius, fovy=opt.fovy)
@@ -31,7 +33,10 @@ class GUI:
         self.need_update = True  # update buffer_image
 
         # models
-        self.device = torch.device("cuda")
+        self.device = get_device(getattr(opt, "device", None))
+        if getattr(opt, "seed", None) is not None:
+            self.seed = str(opt.seed)
+            self.seed_everything()
         self.bg_remover = None
 
         self.guidance_sd = None
@@ -41,7 +46,7 @@ class GUI:
         self.enable_zero123 = False
 
         # renderer
-        self.renderer = Renderer(sh_degree=self.opt.sh_degree)
+        self.renderer = Renderer(sh_degree=self.opt.sh_degree, device=self.device)
         self.gaussain_scale_factor = 1
 
         # input image
@@ -95,9 +100,10 @@ class GUI:
         os.environ["PYTHONHASHSEED"] = str(seed)
         np.random.seed(seed)
         torch.manual_seed(seed)
-        torch.cuda.manual_seed(seed)
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = True
+        if self.device.type == "cuda":
+            torch.cuda.manual_seed(seed)
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = True
 
         self.last_seed = seed
 
@@ -121,6 +127,7 @@ class GUI:
             self.cam.fovx,
             self.cam.near,
             self.cam.far,
+            device=self.device,
         )
 
         self.enable_sd = self.opt.lambda_sd > 0 and self.prompt != ""
@@ -142,7 +149,7 @@ class GUI:
         if self.guidance_zero123 is None and self.enable_zero123:
             print(f"[INFO] loading zero123...")
             from guidance.zero123_utils import Zero123
-            self.guidance_zero123 = Zero123(self.device)
+            self.guidance_zero123 = Zero123(self.device, model_path=getattr(self.opt, "zero123_model", None))
             print(f"[INFO] loaded zero123!")
 
         # input image
@@ -163,9 +170,7 @@ class GUI:
                 self.guidance_zero123.get_img_embeds(self.input_img_torch)
 
     def train_step(self):
-        starter = torch.cuda.Event(enable_timing=True)
-        ender = torch.cuda.Event(enable_timing=True)
-        starter.record()
+        timer = DeviceTimer(self.device)
 
         for _ in range(self.train_steps):
 
@@ -191,7 +196,8 @@ class GUI:
                 loss = loss + 1000 * step_ratio * F.mse_loss(mask, self.input_mask_torch)
 
             ### novel view (manual batch)
-            render_resolution = 128 if step_ratio < 0.3 else (256 if step_ratio < 0.6 else 512)
+            resolutions = getattr(self.opt, "render_resolutions", [128, 256, 512])
+            render_resolution = resolutions[0 if step_ratio < 0.3 else (1 if step_ratio < 0.6 else 2)]
             images = []
             poses = []
             vers, hors, radii = [], [], []
@@ -213,9 +219,9 @@ class GUI:
                 pose = orbit_camera(self.opt.elevation + ver, hor, self.opt.radius + radius)
                 poses.append(pose)
 
-                cur_cam = MiniCam(pose, render_resolution, render_resolution, self.cam.fovy, self.cam.fovx, self.cam.near, self.cam.far)
+                cur_cam = MiniCam(pose, render_resolution, render_resolution, self.cam.fovy, self.cam.fovx, self.cam.near, self.cam.far, device=self.device)
 
-                bg_color = torch.tensor([1, 1, 1] if np.random.rand() > self.opt.invert_bg_prob else [0, 0, 0], dtype=torch.float32, device="cuda")
+                bg_color = torch.tensor([1, 1, 1] if np.random.rand() > self.opt.invert_bg_prob else [0, 0, 0], dtype=torch.float32, device=self.device)
                 out = self.renderer.render(cur_cam, bg_color=bg_color)
 
                 image = out["image"].unsqueeze(0) # [1, 3, H, W] in [0, 1]
@@ -227,7 +233,7 @@ class GUI:
                         pose_i = orbit_camera(self.opt.elevation + ver, hor + 90 * view_i, self.opt.radius + radius)
                         poses.append(pose_i)
 
-                        cur_cam_i = MiniCam(pose_i, render_resolution, render_resolution, self.cam.fovy, self.cam.fovx, self.cam.near, self.cam.far)
+                        cur_cam_i = MiniCam(pose_i, render_resolution, render_resolution, self.cam.fovy, self.cam.fovx, self.cam.near, self.cam.far, device=self.device)
 
                         # bg_color = torch.tensor([0.5, 0.5, 0.5], dtype=torch.float32, device="cuda")
                         out_i = self.renderer.render(cur_cam_i, bg_color=bg_color)
@@ -252,6 +258,11 @@ class GUI:
             if self.enable_zero123:
                 loss = loss + self.opt.lambda_zero123 * self.guidance_zero123.train_step(images, vers, hors, radii, step_ratio)
             
+            # Refuse to export a model after non-finite guidance/training loss.
+            self.last_loss = loss.detach().item()
+            if not np.isfinite(self.last_loss):
+                raise RuntimeError(f"non-finite training loss at step {self.step}")
+
             # optimize step
             loss.backward()
             self.optimizer.step()
@@ -270,9 +281,7 @@ class GUI:
                 if self.step % self.opt.opacity_reset_interval == 0:
                     self.renderer.gaussians.reset_opacity()
 
-        ender.record()
-        torch.cuda.synchronize()
-        t = starter.elapsed_time(ender)
+        t = timer.elapsed_ms()
 
         self.need_update = True
 
@@ -296,9 +305,7 @@ class GUI:
         if not self.need_update:
             return
 
-        starter = torch.cuda.Event(enable_timing=True)
-        ender = torch.cuda.Event(enable_timing=True)
-        starter.record()
+        timer = DeviceTimer(self.device)
 
         # should update image
         if self.need_update:
@@ -312,6 +319,7 @@ class GUI:
                 self.cam.fovx,
                 self.cam.near,
                 self.cam.far,
+                device=self.device,
             )
 
             out = self.renderer.render(cur_cam, self.gaussain_scale_factor)
@@ -349,9 +357,7 @@ class GUI:
 
             self.need_update = False
 
-        ender.record()
-        torch.cuda.synchronize()
-        t = starter.elapsed_time(ender)
+        t = timer.elapsed_ms()
 
         if self.gui:
             dpg.set_value("_log_infer_time", f"{t:.4f}ms ({int(1000/t)} FPS)")
@@ -363,20 +369,19 @@ class GUI:
     def load_input(self, file):
         # load image
         print(f'[INFO] load image from {file}...')
-        img = cv2.imread(file, cv2.IMREAD_UNCHANGED)
-        if img.shape[-1] == 3:
+        with Image.open(file) as source:
+            image = source.copy()
+        if "A" not in image.getbands():
+            import rembg
             if self.bg_remover is None:
                 self.bg_remover = rembg.new_session()
-            img = rembg.remove(img, session=self.bg_remover)
-
-        img = cv2.resize(img, (self.W, self.H), interpolation=cv2.INTER_AREA)
-        img = img.astype(np.float32) / 255.0
+            image = rembg.remove(image, session=self.bg_remover)
+        img = np.asarray(image.convert("RGBA").resize((self.W, self.H), Image.Resampling.BOX)).astype(np.float32) / 255.0
 
         self.input_mask = img[..., 3:]
         # white bg
         self.input_img = img[..., :3] * self.input_mask + (1 - self.input_mask)
-        # bgr to rgb
-        self.input_img = self.input_img[..., ::-1].copy()
+        self.input_img = self.input_img.copy()
 
         # load prompt
         file_prompt = file.replace("_rgba.png", "_caption.txt")
@@ -388,14 +393,16 @@ class GUI:
     @torch.no_grad()
     def save_model(self, mode='geo', texture_size=1024):
         os.makedirs(self.opt.outdir, exist_ok=True)
+        texture_size = getattr(self.opt, "texture_size", texture_size)
+        mesh_resolution = getattr(self.opt, "mesh_resolution", 128)
         if mode == 'geo':
             path = os.path.join(self.opt.outdir, f'{self.opt.save_path}_mesh.ply')
-            mesh = self.renderer.gaussians.extract_mesh(path, self.opt.density_thresh)
+            mesh = self.renderer.gaussians.extract_mesh(path, self.opt.density_thresh, resolution=mesh_resolution)
             mesh.write_ply(path)
 
         elif mode == 'geo+tex':
             path = os.path.join(self.opt.outdir, f'{self.opt.save_path}_mesh.' + self.opt.mesh_format)
-            mesh = self.renderer.gaussians.extract_mesh(path, self.opt.density_thresh)
+            mesh = self.renderer.gaussians.extract_mesh(path, self.opt.density_thresh, resolution=mesh_resolution)
 
             # perform texture extraction
             print(f"[INFO] unwrap uv...")
@@ -412,14 +419,17 @@ class GUI:
             vers = [0] * 8 + [-45] * 8 + [45] * 8 + [-89.9, 89.9]
             hors = [0, 45, -45, 90, -90, 135, -135, 180] * 3 + [0, 0]
 
-            render_resolution = 512
+            render_resolution = getattr(self.opt, "bake_resolution", 512)
 
-            import nvdiffrast.torch as dr
-
-            if not self.opt.force_cuda_rast and (not self.opt.gui or os.name == 'nt'):
-                glctx = dr.RasterizeGLContext()
+            if self.device.type == "cuda":
+                import nvdiffrast.torch as dr
+                if not self.opt.force_cuda_rast and (not self.opt.gui or os.name == 'nt'):
+                    glctx = dr.RasterizeGLContext()
+                else:
+                    glctx = dr.RasterizeCudaContext()
             else:
-                glctx = dr.RasterizeCudaContext()
+                import portable_raster as dr
+                glctx = None
 
             for ver, hor in zip(vers, hors):
                 # render image
@@ -433,6 +443,7 @@ class GUI:
                     self.cam.fovx,
                     self.cam.near,
                     self.cam.far,
+                    device=self.device,
                 )
                 
                 cur_out = self.renderer.render(cur_cam)
@@ -446,10 +457,11 @@ class GUI:
                     # kiui.vis.plot_image(rgbs)
                     
                 # get coordinate in texture image
+                inverse_pose = torch.from_numpy(np.linalg.inv(pose).astype(np.float32)).to(self.device)
                 pose = torch.from_numpy(pose.astype(np.float32)).to(self.device)
                 proj = torch.from_numpy(self.cam.perspective.astype(np.float32)).to(self.device)
 
-                v_cam = torch.matmul(F.pad(mesh.v, pad=(0, 1), mode='constant', value=1.0), torch.inverse(pose).T).float().unsqueeze(0)
+                v_cam = torch.matmul(F.pad(mesh.v, pad=(0, 1), mode='constant', value=1.0), inverse_pose.T).float().unsqueeze(0)
                 v_clip = v_cam @ proj.T
                 rast, rast_db = dr.rasterize(glctx, v_clip, mesh.f, (render_resolution, render_resolution))
 
@@ -498,7 +510,7 @@ class GUI:
             mask = mask.detach().cpu().numpy()
 
             # dilate texture
-            from sklearn.neighbors import NearestNeighbors
+            from scipy.spatial import cKDTree
             from scipy.ndimage import binary_dilation, binary_erosion
 
             inpaint_region = binary_dilation(mask, iterations=32)
@@ -511,12 +523,11 @@ class GUI:
             search_coords = np.stack(np.nonzero(search_region), axis=-1)
             inpaint_coords = np.stack(np.nonzero(inpaint_region), axis=-1)
 
-            knn = NearestNeighbors(n_neighbors=1, algorithm="kd_tree").fit(
-                search_coords
-            )
-            _, indices = knn.kneighbors(inpaint_coords)
+            if not len(search_coords):
+                raise RuntimeError("texture baking observed no UV texels")
+            _, indices = cKDTree(search_coords).query(inpaint_coords)
 
-            albedo[tuple(inpaint_coords.T)] = albedo[tuple(search_coords[indices[:, 0]].T)]
+            albedo[tuple(inpaint_coords.T)] = albedo[tuple(search_coords[indices].T)]
 
             mesh.albedo = torch.from_numpy(albedo).to(self.device)
             mesh.write(path)
@@ -876,7 +887,7 @@ class GUI:
             for i in tqdm.trange(iters):
                 self.train_step()
             # do a last prune
-            self.renderer.gaussians.prune(min_opacity=0.01, extent=1, max_screen_size=1)
+            self.renderer.gaussians.prune(min_opacity=0.01, extent=1, max_screen_size=getattr(self.opt, "final_prune_screen_size", 1))
         # save
         self.save_model(mode='model')
         self.save_model(mode='geo+tex')
@@ -884,14 +895,14 @@ class GUI:
 
 if __name__ == "__main__":
     import argparse
-    from omegaconf import OmegaConf
+    from runtime import load_options
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True, help="path to the yaml config file")
     args, extras = parser.parse_known_args()
 
     # override default config from cli
-    opt = OmegaConf.merge(OmegaConf.load(args.config), OmegaConf.from_cli(extras))
+    opt = load_options(args.config, extras)
 
     gui = GUI(opt)
 

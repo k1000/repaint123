@@ -1,6 +1,7 @@
 """Device selection shared by the CUDA and portable Gaussian renderers."""
 
 import os
+import time
 
 import torch
 
@@ -24,6 +25,43 @@ def get_device(requested=None):
     if device.type not in {"cpu", "cuda", "mps"}:
         raise ValueError(f"Unsupported device: {requested}")
     return device
+
+
+class DeviceTimer:
+    def __init__(self, device):
+        self.device = device
+        self.synchronize()
+        self.started = time.perf_counter()
+
+    def synchronize(self):
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        elif self.device.type == "mps":
+            torch.mps.synchronize()
+
+    def elapsed_ms(self):
+        self.synchronize()
+        return (time.perf_counter() - self.started) * 1000
+
+
+def load_options(path, overrides):
+    if str(path).lower().endswith(".json"):
+        import json
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        values = json.loads(Path(path).read_text())
+        for item in overrides:
+            key, separator, value = item.partition("=")
+            if not separator or key not in values:
+                raise ValueError(f"unknown or malformed config override: {item}")
+            try:
+                values[key] = json.loads(value)
+            except json.JSONDecodeError:
+                values[key] = value
+        return SimpleNamespace(**values)
+    from omegaconf import OmegaConf
+    return OmegaConf.merge(OmegaConf.load(path), OmegaConf.from_cli(overrides))
 
 
 def empty_cache(device):

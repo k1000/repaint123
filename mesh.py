@@ -1,8 +1,7 @@
 import os
-import cv2
 import torch
-import trimesh
 import numpy as np
+from runtime import get_device
 
 def dot(x, y):
     return torch.sum(x * y, -1, keepdim=True)
@@ -98,13 +97,15 @@ class Mesh:
     # load from obj file
     @classmethod
     def load_obj(cls, path, albedo_path=None, device=None):
+        from PIL import Image
+
         assert os.path.splitext(path)[-1] == ".obj"
 
         mesh = cls()
 
         # device
         if device is None:
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            device = get_device()
 
         mesh.device = device
 
@@ -229,8 +230,7 @@ class Mesh:
                 # albedo = np.random.rand(1024, 1024, 3).astype(np.float32)
                 albedo = np.ones((1024, 1024, 3), dtype=np.float32) * np.array([0.5, 0.5, 0.5])  # default color
             else:
-                albedo = cv2.imread(albedo_path, cv2.IMREAD_UNCHANGED)
-                albedo = cv2.cvtColor(albedo, cv2.COLOR_BGR2RGB)
+                albedo = np.asarray(Image.open(albedo_path).convert("RGB"))
                 albedo = albedo.astype(np.float32) / 255
                 print(f"[load_obj] load texture: {albedo.shape}")
 
@@ -244,11 +244,12 @@ class Mesh:
 
     @classmethod
     def load_trimesh(cls, path, device=None):
+        import trimesh
         mesh = cls()
 
         # device
         if device is None:
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            device = get_device()
 
         mesh.device = device
 
@@ -432,6 +433,7 @@ class Mesh:
     
     # write to ply file (only geom)
     def write_ply(self, path):
+        import trimesh
 
         v_np = self.v.detach().cpu().numpy()
         f_np = self.f.detach().cpu().numpy()
@@ -441,6 +443,10 @@ class Mesh:
 
     # write to gltf/glb file (geom + texture)
     def write_glb(self, path):
+        if str(path).lower().endswith(".glb"):
+            from portable_glb import write_glb
+            return write_glb(self, path)
+        import cv2
 
         assert self.vn is not None and self.vt is not None # should be improved to support export without texture...
 
@@ -574,6 +580,7 @@ class Mesh:
 
     # write to obj file (geom + texture)
     def write_obj(self, path):
+        from PIL import Image
 
         mtl_path = path.replace(".obj", ".mtl")
         albedo_path = path.replace(".obj", "_albedo.png")
@@ -619,4 +626,4 @@ class Mesh:
 
         albedo = self.albedo.detach().cpu().numpy()
         albedo = (albedo * 255).astype(np.uint8)
-        cv2.imwrite(albedo_path, cv2.cvtColor(albedo, cv2.COLOR_RGB2BGR))
+        Image.fromarray(albedo).save(albedo_path)

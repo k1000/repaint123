@@ -32,7 +32,14 @@ class IPAdapter:
         self.scale = scale
         
         # load ip adapter model
-        ipadapter_model = torch.load(ipadapter_ckpt_path, map_location="cpu")
+        if str(ipadapter_ckpt_path).endswith(".safetensors"):
+            from safetensors.torch import load_file
+            flat = load_file(ipadapter_ckpt_path, device="cpu")
+            ipadapter_model = {name: {key[len(name)+1:]: value for key, value in flat.items()
+                                     if key.startswith(name+".")}
+                               for name in ("image_proj", "ip_adapter")}
+        else:
+            ipadapter_model = torch.load(ipadapter_ckpt_path, map_location="cpu", weights_only=True)
 
         # detect features
         self.is_plus = "latents" in ipadapter_model["image_proj"]
@@ -43,7 +50,7 @@ class IPAdapter:
         self.num_tokens = 16 if self.is_plus else 4
 
         # set image encoder
-        self.image_encoder = CLIPVisionModelWithProjection.from_pretrained(image_encoder_path).to(self.device, dtype=self.dtype)
+        self.image_encoder = CLIPVisionModelWithProjection.from_pretrained(image_encoder_path, use_safetensors=True).to(self.device, dtype=self.dtype)
         self.clip_image_processor = CLIPImageProcessor(resample=resample)
 
         # set IPAdapter
@@ -71,7 +78,7 @@ class IPAdapter:
             embedding_dim=self.image_encoder.config.hidden_size,
             output_dim=self.output_cross_attention_dim,
             ff_mult=4
-        ).to(self.device, dtype=torch.float32)
+        ).to(self.device, dtype=self.dtype)
         return image_proj_model
 
     def set_ip_adapter(self):
@@ -102,14 +109,14 @@ class IPAdapter:
     @torch.inference_mode()
     def get_image_embeds(self, images, negative_images=None):
         clip_image = self.clip_image_processor(images=images, return_tensors="pt").pixel_values
-        clip_image = clip_image.to(self.device, dtype=torch.float32)
+        clip_image = clip_image.to(self.device, dtype=self.dtype)
 
         if not self.is_plus:
             clip_image_embeds = self.image_encoder(clip_image).image_embeds
             image_prompt_embeds = self.image_proj_model(clip_image_embeds)
             if negative_images is not None:
                 negative_clip_image = self.clip_image_processor(images=negative_images, return_tensors="pt").pixel_values
-                negative_clip_image = negative_clip_image.to(self.device, dtype=torch.float32)
+                negative_clip_image = negative_clip_image.to(self.device, dtype=self.dtype)
                 negative_image_prompt_embeds = self.image_encoder(negative_clip_image).image_embeds
             else:
                 negative_image_prompt_embeds = torch.zeros_like(clip_image_embeds)
@@ -119,7 +126,7 @@ class IPAdapter:
             image_prompt_embeds = self.image_proj_model(clip_image_embeds)
             if negative_images is not None:
                 negative_clip_image = self.clip_image_processor(images=negative_images, return_tensors="pt").pixel_values
-                negative_clip_image = negative_clip_image.to(self.device, dtype=torch.float32)
+                negative_clip_image = negative_clip_image.to(self.device, dtype=self.dtype)
                 negative_clip_image_embeds = self.image_encoder(negative_clip_image, output_hidden_states=True).hidden_states[-2]
             else:
                 negative_clip_image_embeds = self.image_encoder(torch.zeros_like(clip_image), output_hidden_states=True).hidden_states[-2]

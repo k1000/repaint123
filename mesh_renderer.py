@@ -1,14 +1,12 @@
 import os
 import math
-import cv2
-import trimesh
 import numpy as np
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-import nvdiffrast.torch as dr
+from runtime import get_device
 from mesh import Mesh, safe_normalize
 
 def scale_img_nhwc(x, size, mag='bilinear', min='bilinear'):
@@ -40,19 +38,25 @@ def make_divisible(x, m=8):
     return int(math.ceil(x / m) * m)
 
 class Renderer(nn.Module):
-    def __init__(self, opt):
+    def __init__(self, opt, mesh=None, device=None):
         
         super().__init__()
 
         self.opt = opt
 
-        self.mesh = Mesh.load(self.opt.mesh, resize=False)
-        # self.mesh = Mesh.load(self.opt.mesh, resize=False, front_dir=opt.front_dir)
+        self.device = get_device(device)
+        self.mesh = Mesh.load(self.opt.mesh, resize=False, device=self.device) if mesh is None else mesh.to(self.device)
 
-        if not self.opt.force_cuda_rast and (not self.opt.gui or os.name == 'nt'):
-            self.glctx = dr.RasterizeGLContext()
+        if self.device.type == "cuda":
+            import nvdiffrast.torch as dr
+            if not self.opt.force_cuda_rast and (not self.opt.gui or os.name == 'nt'):
+                self.glctx = dr.RasterizeGLContext()
+            else:
+                self.glctx = dr.RasterizeCudaContext()
         else:
-            self.glctx = dr.RasterizeCudaContext()
+            import portable_raster as dr
+            self.glctx = None
+        self.dr = dr
         
         # extract trainable parameters
         self.v_offsets = nn.Parameter(torch.zeros_like(self.mesh.v))
@@ -87,6 +91,7 @@ class Renderer(nn.Module):
             h, w = h0, w0
         
         results = {}
+        dr = self.dr
 
         # get v
         if self.opt.train_geo:
@@ -94,11 +99,12 @@ class Renderer(nn.Module):
         else:
             v = self.mesh.v
 
+        inverse_pose = torch.from_numpy(np.linalg.inv(pose).astype(np.float32)).to(v.device)
         pose = torch.from_numpy(pose.astype(np.float32)).to(v.device)
         proj = torch.from_numpy(proj.astype(np.float32)).to(v.device)
 
-        # get v_clip and render rgb
-        v_cam = torch.matmul(F.pad(v, pad=(0, 1), mode='constant', value=1.0), torch.inverse(pose).T).float().unsqueeze(0)
+        # Camera matrices are non-trainable; invert on CPU, avoiding MPS linalg gaps.
+        v_cam = torch.matmul(F.pad(v, pad=(0, 1), mode='constant', value=1.0), inverse_pose.T).float().unsqueeze(0)
         v_clip = v_cam @ proj.T
 
         rast, rast_db = dr.rasterize(self.glctx, v_clip, self.mesh.f, (h, w))

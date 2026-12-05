@@ -3,13 +3,12 @@ import cv2
 import time
 import tqdm
 import numpy as np
-import dearpygui.dearpygui as dpg
 
 import torch
 import torch.nn.functional as F
 
-import trimesh
-import rembg
+from runtime import get_device, DeviceTimer
+from portable_raster import sample_grid_zero
 
 from cam_utils import orbit_camera, OrbitCamera
 from mesh_renderer import Renderer
@@ -18,16 +17,8 @@ from cam_utils import get_ray_directions
 from PIL import Image
 import json
 from diffusers import DDIMScheduler
-from inpaint.views_dataset import MultiviewDataset
-from torch.utils.data import DataLoader
 from typing import Any, Dict, Union, List
 from pathlib import Path
-from inpaint.view_generation.depth_supervised_inpainting_pipeline import (
-    StableDiffusionDepth2ImgInpaintingPipeline,
-)
-from inpaint.view_generation.MasaCtrlPipeline import(
-    MasaCtrlPipeline,
-)
 # from inpaint.view_generation.ControlNetPipeline import(
 #     ControlNetPipeline,
 # )
@@ -48,7 +39,7 @@ from inpaint.view_generation.mask_options import (
 )
 from inpaint.view_generation.utils import import_config_key, view_dep_prompt
 
-from pytorch3d.renderer import (
+from camera_math import (
     look_at_view_transform,
     FoVPerspectiveCameras,
 )
@@ -56,9 +47,6 @@ from ip_adapter.ip_adapter import IPAdapter
 import torchvision.transforms.functional as TF
 from torchvision.utils import make_grid
 
-import debugpy; debugpy.connect(("localhost", 5678)) 
-from transformers import AutoTokenizer, AutoModel
-import torch
 import torchvision.transforms as T
 from PIL import Image
 
@@ -192,6 +180,9 @@ class GUI:
     def __init__(self, opt):
         self.opt = opt  # shared with the trainer's opt to support in-place modification of rendering parameters.
         self.gui = opt.gui # enable gui
+        if self.gui:
+            global dpg
+            import dearpygui.dearpygui as dpg
         self.W = opt.W
         self.H = opt.H
         self.cam = OrbitCamera(opt.W, opt.H, r=opt.radius, fovy=opt.fovy)
@@ -203,7 +194,10 @@ class GUI:
         self.need_update = True  # update buffer_image
 
         # models
-        self.device = torch.device("cuda")
+        self.device = get_device(getattr(opt, "device", None))
+        if getattr(opt, "seed", None) is not None:
+            self.seed = str(opt.seed)
+            self.seed_everything()
         self.bg_remover = None
 
         self.guidance_sd = None
@@ -213,7 +207,7 @@ class GUI:
         self.enable_zero123 = False
 
         # renderer
-        self.renderer = Renderer(opt).to(self.device)
+        self.renderer = Renderer(opt, device=self.device).to(self.device)
 
         # input image
         self.input_img = None
@@ -260,9 +254,10 @@ class GUI:
         os.environ["PYTHONHASHSEED"] = str(seed)
         np.random.seed(seed)
         torch.manual_seed(seed)
-        torch.cuda.manual_seed(seed)
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = True
+        if self.device.type == "cuda":
+            torch.cuda.manual_seed(seed)
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = True
 
         self.last_seed = seed
 
@@ -298,7 +293,7 @@ class GUI:
         if self.guidance_zero123 is None and self.enable_zero123:
             print(f"[INFO] loading zero123...")
             from guidance.zero123_utils import Zero123
-            self.guidance_zero123 = Zero123(self.device)
+            self.guidance_zero123 = Zero123(self.device, model_path=getattr(self.opt, "zero123_model", None))
             print(f"[INFO] loaded zero123!")
 
         # input image
@@ -321,6 +316,8 @@ class GUI:
                 self.guidance_zero123.get_img_embeds(self.input_img_torch)
         
     def prepare_inpaint(self):
+        if not self.prompt:
+            raise ValueError("iterative repainting requires a descriptive prompt; automatic captioning is not ported")
         # config
         with open(self.opt.inpaint_config_path) as json_file:
             self.inpaint_config = json.load(json_file)
@@ -340,19 +337,29 @@ class GUI:
         self.occlu_mask = []
         
         # pipeline
-        controlnet_depth = ControlNetModel.from_pretrained("/data/aigc/tzy/zjw/control_v11f1p_sd15_depth").to("cuda")
+        model_root = os.environ.get("REPAINT_MODEL_ROOT", "models")
+        # The upstream cache/DDNM path mixes dtypes under FP16 on Metal.
+        # Keep progressive repainting in FP32; Zero123's separate FP16 path works.
+        dtype = torch.float32
+        variant = getattr(self.opt, "repaint_variant", None)
+        controlnet_depth = ControlNetModel.from_pretrained(
+            os.path.join(model_root, "controlnet-depth"), torch_dtype=dtype,
+            variant=variant, use_safetensors=True, local_files_only=True,
+        ).to(self.device)
         self.scheduler = DDIMScheduler(beta_start=0.00085, beta_end=0.012,
                           beta_schedule="scaled_linear", clip_sample=False,
                           set_alpha_to_one=False, steps_offset=1)
         self.pipe = ControlNetPipeline.from_pretrained(
-               "/data/aigc/tzy/zjw/runwayml-stable-diffusion-v1-5", controlnet=controlnet_depth, scheduler= self.scheduler,
-        ).to("cuda")
+            os.path.join(model_root, "sd15"), controlnet=controlnet_depth, scheduler=self.scheduler,
+            torch_dtype=dtype, variant=variant, use_safetensors=True, local_files_only=True,
+        ).to(self.device)
         
         # inpaint config
-        rng_randn = torch.Generator(device=self.device)
+        rng_randn = torch.Generator(device="cpu").manual_seed(getattr(self.opt, "seed", 123))
         self.latents = torch.randn(
-            (1, 4, self.opt.ref_size // 8, self.opt.ref_size // 8), generator=rng_randn, dtype=torch.float16, device=self.device
-        )
+            (1, 4, self.opt.ref_size // 8, self.opt.ref_size // 8), generator=rng_randn,
+            dtype=dtype, device="cpu",
+        ).to(self.device)
         self.num_inference_steps = self.inpaint_config["num_inference_steps"]
         self.n_propmt = import_config_key(self.inpaint_config, "negative_prompt", None)
         self.inpainting_strength = import_config_key(self.inpaint_config, "inpainting_strength", 1)
@@ -360,9 +367,9 @@ class GUI:
         self.mask_blend_kernel = import_config_key(self.inpaint_config, "mask_blend_kernel", -1)
         self.latent_blend_kernel = import_config_key(self.inpaint_config, "latent_blend_kernel", -1)
         
-        image_encoder_path = "models/image_encoder"
-        ip_ckpt = "models/ip-adapter-plus_sd15.bin"
-        self.ip_adapter = IPAdapter(self.pipe, ip_ckpt, image_encoder_path, scale=self.opt.scale, device=self.device)
+        image_encoder_path = os.path.join(model_root, "ip-adapter/models/image_encoder")
+        ip_ckpt = os.path.join(model_root, "ip-adapter/models/ip-adapter-plus_sd15.safetensors")
+        self.ip_adapter = IPAdapter(self.pipe, ip_ckpt, image_encoder_path, scale=self.opt.scale, device=self.device, dtype=dtype)
         # self.ip_adapter = IPAdapter(self.pipe, ip_ckpt, image_encoder_path, device=self.device)
 
         step = 0
@@ -370,39 +377,8 @@ class GUI:
         self.masa_editor = MutualSelfAttentionControl(step, layer, total_steps=self.num_inference_steps, strength=self.opt.denoise_strength)
         self.base_editor = AttentionBase()
         
-        path = "~/tzy/zjw/OpenGVLab/InternVL-Chat-V1-5"
-        # If you have an 80G A100 GPU, you can put the entire model on a single GPU.
-        self.caption_model = AutoModel.from_pretrained(
-            path,
-            torch_dtype=torch.bfloat16,
-            low_cpu_mem_usage=True,
-            trust_remote_code=True).eval().cuda()
-        # Otherwise, you need to set device_map='auto' to use multiple GPUs for inference.
-        # import os
-        # os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
-        # model = AutoModel.from_pretrained(
-        #     path,
-        #     torch_dtype=torch.bfloat16,
-        #     low_cpu_mem_usage=True,
-        #     trust_remote_code=True,
-        #     device_map='auto').eval()
-
-        self.caption_tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
-        
-        # set the max number of tiles in `max_num`
-        pixel_values = self.input_img_torch[0].to(torch.bfloat16).cuda()
-
-        generation_config = dict(
-            num_beams=1,
-            max_new_tokens=512,
-            do_sample=False,
-        )
-
-
-        # single-round single-image conversation
-        question = "Describe the image in detail." # Please describe the picture in detail
-        response = self.caption_model.chat(self.caption_tokenizer, pixel_values, question, generation_config)
-        self.text_ref = response
+        # Use the caller's description rather than a private, remote-code VLM.
+        self.text_ref = self.prompt
         
     # paint config
     # paint facade
@@ -421,6 +397,11 @@ class GUI:
             depth_tensors_new.append(depth_tensor)
         return depth_tensors_new
     
+    def _sample_reprojection(self, image, grid, mode):
+        if self.device.type == "mps":
+            return sample_grid_zero(image, grid, mode)
+        return F.grid_sample(image, grid, mode=mode, padding_mode="zeros", align_corners=False)
+
     @torch.no_grad()
     def get_occlu_mask(self, depth_tensor, depth_tensor2, camera):
         Z_near, Z_far = self.cam.near, self.cam.far
@@ -455,7 +436,7 @@ class GUI:
 
         ndc_coords = -camera.transform_points_ndc(pt_cloud)[:, :, :2]
         grid = ndc_coords[None, ...]
-        rev_depth = torch.nn.functional.grid_sample(pt_cloud2[None,].permute(0, 3, 1, 2), grid, mode="bilinear", padding_mode="zeros")
+        rev_depth = self._sample_reprojection(pt_cloud2[None,].permute(0, 3, 1, 2), grid, "bilinear")
         rev_depth_masked = rev_depth.permute(0,2,3,1)[0] * front_mask
         
         occlu_threshold = self.opt.occlu_threshold
@@ -487,7 +468,7 @@ class GUI:
         # Image.fromarray(occlu_mask.to(torch.uint8).mul(255).cpu().numpy()).save(os.path.join(self.debug_path, f'{self.paint_step}_v{view}_v{view2}_mask.jpg'))
         
         z_normal = (out['viewcos']* (out['alpha'] > 0).float()).permute(2,0,1)[None]
-        rev_z_normal = torch.nn.functional.grid_sample(out2['viewcos'].permute(2,0,1)[None], grid, mode="nearest", padding_mode="zeros")
+        rev_z_normal = self._sample_reprojection(out2['viewcos'].permute(2,0,1)[None], grid, "nearest")
         rev_z_normal = rev_z_normal * (out['alpha'] > 0).float().permute(2,0,1)[None]
         
         z = rev_z_normal - z_normal
@@ -518,6 +499,8 @@ class GUI:
             ddnm=True
         )
         
+        if not all(torch.isfinite(value).all().item() for value in [start_code, *latents_list, *noise_list]):
+            raise RuntimeError("DDIM inversion produced non-finite latents")
         return start_code, latents_list, noise_list
     
     def update_ref(self):
@@ -856,9 +839,7 @@ class GUI:
         save_tensor2image(torch.cat(occlu_imgs), os.path.join(self.debug_path, f'{self.paint_step}_occlu_imgs.jpg'))
         
     def train_step(self):
-        starter = torch.cuda.Event(enable_timing=True)
-        ender = torch.cuda.Event(enable_timing=True)
-        starter.record()
+        timer = DeviceTimer(self.device)
 
 
         for _ in range(self.train_steps):
@@ -930,7 +911,7 @@ class GUI:
                     loss = loss + F.mse_loss(image * valid_mask*self.occlu_mask[choice][...,None], self.input_img_torch_channel_last * valid_mask*self.occlu_mask[choice][...,None])
 
             ### novel view (manual batch)
-            render_resolution = 512
+            render_resolution = getattr(self.opt, "refine_render_resolution", 512)
             images = []
             poses = []
             vers, hors, radii = [], [], []
@@ -1000,6 +981,10 @@ class GUI:
                 loss = loss + self.opt.lambda_zero123 * F.mse_loss(images, refined_images)
                 # loss = loss + self.opt.lambda_zero123 * self.lpips_loss(images, refined_images)
 
+            self.last_loss = loss.detach().item()
+            if not np.isfinite(self.last_loss):
+                raise RuntimeError(f"non-finite refinement loss at step {self.step}")
+
             # optimize step
             loss.backward()
             self.optimizer.step()
@@ -1013,9 +998,7 @@ class GUI:
                     self.paint_bidirectional()
                 self.optimizer.zero_grad()
 
-        ender.record()
-        torch.cuda.synchronize()
-        t = starter.elapsed_time(ender)
+        t = timer.elapsed_ms()
 
         self.need_update = True
 
@@ -1039,9 +1022,7 @@ class GUI:
         if not self.need_update:
             return
 
-        starter = torch.cuda.Event(enable_timing=True)
-        ender = torch.cuda.Event(enable_timing=True)
-        starter.record()
+        timer = DeviceTimer(self.device)
 
         # should update image
         if self.need_update:
@@ -1067,9 +1048,7 @@ class GUI:
 
             self.need_update = False
 
-        ender.record()
-        torch.cuda.synchronize()
-        t = starter.elapsed_time(ender)
+        t = timer.elapsed_ms()
 
         if self.gui:
             dpg.set_value("_log_infer_time", f"{t:.4f}ms ({int(1000/t)} FPS)")
@@ -1090,6 +1069,7 @@ class GUI:
         print(f'[INFO] load image from {file}...')
         img = cv2.imread(file, cv2.IMREAD_UNCHANGED)
         if img.shape[-1] == 3:
+            import rembg
             if self.bg_remover is None:
                 self.bg_remover = rembg.new_session()
             img = rembg.remove(img, session=self.bg_remover)
@@ -1443,7 +1423,7 @@ class GUI:
 
 if __name__ == "__main__":
     import argparse
-    from omegaconf import OmegaConf
+    from runtime import load_options
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True, help="path to the yaml config file")
@@ -1451,7 +1431,7 @@ if __name__ == "__main__":
     args, extras = parser.parse_known_args()
 
     # override default config from cli
-    opt = OmegaConf.merge(OmegaConf.load(args.config), OmegaConf.from_cli(extras))
+    opt = load_options(args.config, extras)
     opt.ddnm_strength = args.ddnm_strength
     
     # auto find mesh from stage 1

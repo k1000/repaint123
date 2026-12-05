@@ -15,27 +15,31 @@ import torch.nn.functional as F
 import sys
 sys.path.append('./')
 
-from zero123 import Zero123Pipeline
+from zero123 import Zero123Pipeline, CLIPCameraProjection
+from runtime import get_device
+import os
 
 
 class Zero123(nn.Module):
-    def __init__(self, device, fp16=True, t_range=[0.02, 0.98]):
+    def __init__(self, device, fp16=True, t_range=[0.02, 0.98], model_path=None, local_files_only=False):
         super().__init__()
 
-        self.device = device
-        self.fp16 = fp16
-        self.dtype = torch.float16 if fp16 else torch.float32
-
-        self.pipe = Zero123Pipeline.from_pretrained(            
-            # "bennyguo/zero123-diffusers",
-            "/data/aigc/tzy/zjw/zero123-xl",
-            # './model_cache/zero123_xl',
-            variant="fp16_ema" if self.fp16 else None,
-            torch_dtype=self.dtype,
+        self.device = get_device(device)
+        self.fp16 = fp16 and self.device.type != "cpu"
+        self.dtype = torch.float16 if self.fp16 else torch.float32
+        model_path = model_path or os.environ.get("REPAINT_ZERO123_MODEL", "ashawkey/zero123-xl-diffusers")
+        # Load the camera projection with our local class. Never execute model
+        # repository Python, and accept only safetensors weight files.
+        projection = CLIPCameraProjection.from_pretrained(
+            model_path, subfolder="clip_camera_projection", torch_dtype=self.dtype,
+            use_safetensors=True, local_files_only=local_files_only,
+        )
+        self.pipe = Zero123Pipeline.from_pretrained(
+            model_path, clip_camera_projection=projection, torch_dtype=self.dtype,
+            use_safetensors=True, local_files_only=local_files_only,
         ).to(self.device)
-
-        # for param in self.pipe.parameters():
-        #     param.requires_grad = False
+        for module in (self.pipe.image_encoder, self.pipe.vae, self.pipe.unet, self.pipe.clip_camera_projection):
+            module.requires_grad_(False)
 
         self.pipe.image_encoder.eval()
         self.pipe.vae.eval()
@@ -60,7 +64,7 @@ class Zero123(nn.Module):
     def get_img_embeds(self, x):
         # x: image tensor in [0, 1]
         x = F.interpolate(x, (256, 256), mode='bilinear', align_corners=False)
-        x_pil = [TF.to_pil_image(image) for image in x]
+        x_pil = [TF.to_pil_image(image.detach().cpu()) for image in x]
         x_clip = self.pipe.feature_extractor(images=x_pil, return_tensors="pt").pixel_values.to(device=self.device, dtype=self.dtype)
         c = self.pipe.image_encoder(x_clip).image_embeds
         v = self.encode_imgs(x.to(self.dtype)) / self.vae.config.scaling_factor
@@ -208,7 +212,7 @@ if __name__ == '__main__':
 
     opt = parser.parse_args()
 
-    device = torch.device('cuda')
+    device = get_device()
 
     print(f'[INFO] loading image from {opt.input} ...')
     image = cv2.imread(opt.input, cv2.IMREAD_UNCHANGED)

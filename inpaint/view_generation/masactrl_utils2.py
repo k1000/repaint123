@@ -11,6 +11,18 @@ from torchvision.utils import save_image
 from einops import rearrange, repeat
 
 
+def _ip_attention_probs(attention, query, key):
+    dtype = query.dtype
+    if attention.upcast_attention:
+        query, key = query.float(), key.float()
+    # MPS baddbmm(beta=0) can propagate NaNs from its ignored, uninitialised
+    # accumulator. No scratch accumulator is needed for unmasked IP attention.
+    scores = torch.bmm(query, key.transpose(-1, -2)) * attention.scale
+    if attention.upcast_softmax:
+        scores = scores.float()
+    return scores.softmax(dim=-1).to(dtype)
+
+
 class AttentionBase:
     def __init__(self):
         self.cur_step = 0
@@ -95,6 +107,21 @@ def regiter_attention_editor_diffusers(model, editor: AttentionBase, hook=False)
     """
     Register a attention editor to Diffuser Pipeline, refer from [Prompt-to-Prompt]
     """
+    previous = getattr(model.unet, "_repaint_step_hook", None)
+    if previous is not None:
+        previous.remove()
+
+    def begin_step(module, args, kwargs):
+        timestep = args[1] if len(args) > 1 else kwargs["timestep"]
+        matches = (model.scheduler.timesteps == int(timestep)).nonzero().flatten()
+        if not len(matches):
+            raise ValueError(f"attention timestep is not in the scheduler: {timestep}")
+        # RePaint may evaluate the UNet repeatedly for one scheduler timestep.
+        # Key the cache by diffusion step, not by the number of UNet calls.
+        editor.cur_step = int(matches[0])
+        editor.cur_att_layer = 0
+
+    model.unet._repaint_step_hook = model.unet.register_forward_pre_hook(begin_step, with_kwargs=True)
     def ca_forward(self, place_in_unet):
         def forward(x, encoder_hidden_states=None, attention_mask=None, context=None, mask=None):
             """
@@ -163,7 +190,7 @@ def regiter_attention_editor_diffusers(model, editor: AttentionBase, hook=False)
                 ip_value = self.head_to_batch_dim(ip_value)
                 
                 # ip_attention_probs = torch.einsum('b i d, b j d -> b i j', q, ip_key) * self.scale
-                ip_attention_probs = self.get_attention_scores(q, ip_key, None)
+                ip_attention_probs = _ip_attention_probs(self, q, ip_key)
                 
                 ip_hidden_states = torch.bmm(ip_attention_probs, ip_value)
                 

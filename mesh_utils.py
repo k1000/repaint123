@@ -1,6 +1,9 @@
 import numpy as np
 import pymeshlab as pml
 
+_Percentage = pml.PercentageValue if hasattr(pml, "PercentageValue") else pml.Percentage
+_Absolute = pml.PureValue if hasattr(pml, "PureValue") else pml.AbsoluteValue
+
 
 def poisson_mesh_reconstruction(points, normals=None):
     # points/normals: [N, 3] np.ndarray
@@ -70,7 +73,7 @@ def decimate_mesh(
         if remesh:
             # ms.apply_coord_taubin_smoothing()
             ms.meshing_isotropic_explicit_remeshing(
-                iterations=3, targetlen=pml.Percentage(1)
+                iterations=3, targetlen=_Percentage(1)
             )
 
         # extract mesh
@@ -110,7 +113,7 @@ def clean_mesh(
 
     if v_pct > 0:
         ms.meshing_merge_close_vertices(
-            threshold=pml.Percentage(v_pct)
+            threshold=_Percentage(v_pct)
         )  # 1/10000 of bounding box diagonal
 
     ms.meshing_remove_duplicate_faces()  # faces defined by the same verts
@@ -118,7 +121,7 @@ def clean_mesh(
 
     if min_d > 0:
         ms.meshing_remove_connected_component_by_diameter(
-            mincomponentdiag=pml.Percentage(min_d)
+            mincomponentdiag=_Percentage(min_d)
         )
 
     if min_f > 0:
@@ -132,7 +135,7 @@ def clean_mesh(
     if remesh:
         # ms.apply_coord_taubin_smoothing()
         ms.meshing_isotropic_explicit_remeshing(
-            iterations=3, targetlen=pml.AbsoluteValue(remesh_size)
+            iterations=3, targetlen=_Absolute(remesh_size)
         )
 
     # extract mesh

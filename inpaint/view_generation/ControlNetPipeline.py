@@ -189,7 +189,7 @@ class A_functions:
         """
         temp = self.Vt(vec)
         singulars = self.singulars()
-        return self.U(singulars * temp[:, :singulars.shape[0]])
+        return self.U(singulars * temp[:, :singulars.shape[0]]).to(vec)
     
     def At(self, vec):
         """
@@ -232,11 +232,11 @@ class A_functions:
 
 class Deblurring(A_functions):
     def mat_by_img(self, M, v):
-        return torch.matmul(M, v.reshape(v.shape[0] * self.channels, self.img_dim,
+        return torch.matmul(M, v.float().reshape(v.shape[0] * self.channels, self.img_dim,
                         self.img_dim)).reshape(v.shape[0], self.channels, M.shape[0], self.img_dim)
 
     def img_by_mat(self, v, M):
-        return torch.matmul(v.reshape(v.shape[0] * self.channels, self.img_dim,
+        return torch.matmul(v.float().reshape(v.shape[0] * self.channels, self.img_dim,
                         self.img_dim), M).reshape(v.shape[0], self.channels, self.img_dim, M.shape[1])
 
     def __init__(self, kernel, channels, img_dim, device, ZERO = 3e-2):
@@ -249,7 +249,9 @@ class Deblurring(A_functions):
                 if j < 0 or j >= img_dim: continue
                 A_small[i, j] = kernel[j - i + kernel.shape[0]//2]
         #get the svd of the 1D conv
-        self.U_small, self.singulars_small, self.V_small = torch.svd(A_small, some=False)
+        # This small, one-time factorisation has no native MPS SVD kernel.
+        decomposition = torch.svd(A_small.cpu() if A_small.device.type == "mps" else A_small, some=False)
+        self.U_small, self.singulars_small, self.V_small = [value.to(device) for value in decomposition]
         #ZERO = 3e-2
         self.singulars_small_orig = self.singulars_small.clone()
         self.singulars_small[self.singulars_small < ZERO] = 0
@@ -310,7 +312,7 @@ class Deblurring(A_functions):
         factors[singulars == 0] = 0.
         
         temp[:, :singulars.shape[0]] = temp[:, :singulars.shape[0]] * factors
-        return self.V(self.add_zeros(temp))
+        return self.V(self.add_zeros(temp)).to(vec)
     
     def Lambda(self, vec, a, sigma_y, sigma_t, eta):
         temp_vec = self.mat_by_img(self.V_small.transpose(0, 1), vec.clone())
@@ -5068,7 +5070,7 @@ class ControlNetMasaCachePipeline2(StableDiffusionControlNetImg2ImgPipeline):
             # A = torch.nn.AdaptiveAvgPool2d((64//scale,64//scale))
             # Ap = lambda z: MeanUpsample(z,scale)
             
-            A_funcs = Deblurring(torch.Tensor([1 / 9] * 9).to(self.device), 4, 64, self.device)
+            A_funcs = Deblurring(torch.Tensor([1 / 9] * 9).to(self.device), 4, latents_img_ori.shape[-1], self.device)
             A = lambda z: A_funcs.A(z)
             Ap = lambda z: A_funcs.A_pinv(z)
             y = A(latents_img_ori)
@@ -6519,7 +6521,7 @@ class ControlNetMasaCachePipeline2(StableDiffusionControlNetImg2ImgPipeline):
             # A = torch.nn.AdaptiveAvgPool2d((64//scale,64//scale))
             # Ap = lambda z: MeanUpsample(z,scale)
             
-            A_funcs = Deblurring(torch.Tensor([1 / 9] * 9).to(self.device), 4, 64, self.device)
+            A_funcs = Deblurring(torch.Tensor([1 / 9] * 9).to(self.device), 4, latents_img_ori.shape[-1], self.device)
             A = lambda z: A_funcs.A(z)
             Ap = lambda z: A_funcs.A_pinv(z)
             y = A(latents_img_ori)

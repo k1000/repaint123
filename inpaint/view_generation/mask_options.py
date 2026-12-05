@@ -1,7 +1,13 @@
 import cv2
 import numpy as np
-import skimage.measure
 from PIL import Image
+
+
+def _block_reduce(image, operation):
+    height, width = image.shape
+    padded = np.pad(image, ((0, -height % 8), (0, -width % 8)))
+    blocks = padded.reshape(padded.shape[0]//8, 8, padded.shape[1]//8, 8)
+    return operation(blocks, axis=(1, 3))
 
 
 def original_mask(img, kernel_size=5):
@@ -15,7 +21,7 @@ def original_mask(img, kernel_size=5):
 
 def pool_mask(img, kernel_size=5):
     mask_uint8 = original_mask(img)
-    mask_pooled = skimage.measure.block_reduce(mask_uint8, (8, 8), np.min)
+    mask_pooled = _block_reduce(mask_uint8, np.min)
     mask_pooled = mask_pooled.repeat(8, axis=0).repeat(8, axis=1)
     return mask_pooled
 
@@ -29,13 +35,13 @@ def erode_mask(img, kernel_size=5):
 
 def erode_pool_mask(img, kernel_size=5):
     erode = erode_mask(img, kernel_size=kernel_size)
-    mask_pooled = skimage.measure.block_reduce(erode, (8, 8), np.min)
+    mask_pooled = _block_reduce(erode, np.min)
     mask_pooled = mask_pooled.repeat(8, axis=0).repeat(8, axis=1)
     return mask_pooled
 
 def mean_pool_mask(img, kernel_size=5):
     mask_uint8 = original_mask(img)
-    mask_pooled = skimage.measure.block_reduce(mask_uint8, (8, 8), np.mean)
+    mask_pooled = _block_reduce(mask_uint8, np.mean)
     mask_pooled = mask_pooled.repeat(8, axis=0).repeat(8, axis=1)
     return mask_pooled
 

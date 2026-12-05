@@ -1,5 +1,7 @@
-# Gaussian-core tests and synthetic smoke only; not full image-to-3D.
-# Verified on Python 3.10, macOS arm64.
+# Core renderer/headless tests; not diffusion or native extraction dependencies.
+# Verified on Python 3.10, macOS arm64; real guidance uses Python 3.11/torch 2.10.
 torch==2.7.1
 numpy==2.2.6
 scipy==1.14.1
+Pillow>=10,<13
+tqdm>=4.66,<5

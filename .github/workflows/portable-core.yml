@@ -1,4 +1,4 @@
-name: Portable Gaussian core
+name: Portable macOS port
 
 on:
   push:
@@ -10,19 +10,34 @@ permissions:
   contents: read
 
 jobs:
-  cpu:
+  core-cpu:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.10'
-      - name: Install CPU-only test dependencies
+      - name: Install CPU-only core test dependencies
         run: |
           python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r requirements-macos-core.txt
-      - name: Core tests (MPS-specific tests skip on Linux)
+      - name: Core tests (optional guidance and Metal tests skip)
         run: python -m unittest discover -s tests -v
       - name: Synthetic fitting smoke (not image-to-3D)
         run: python macos_smoke.py --device cpu
+
+  guidance-cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install pinned guidance compatibility dependencies
+        run: |
+          python -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements-macos-guidance.txt opencv-python-headless==4.12.0.88 trimesh==5.2.2
+      - name: All CPU regressions (no checkpoints or network inference)
+        run: python -m unittest discover -s tests -v
