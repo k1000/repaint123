@@ -1,0 +1,5 @@
+# Gaussian-core tests and synthetic smoke only; not full image-to-3D.
+# Verified on Python 3.10, macOS arm64.
+torch==2.7.1
+numpy==2.2.6
+scipy==1.14.1
